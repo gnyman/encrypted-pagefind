@@ -312,11 +312,25 @@ impl PagefindIndexes {
         outdir: &PathBuf,
         synthetic: bool,
     ) -> Option<Vec<SyntheticFile>> {
-        let encryption = options.encryption_key.as_deref().map(|key| EncryptionConfig {
+        let mut encryption = options.encryption_key.as_deref().map(|key| EncryptionConfig {
             key,
             iterations: options.encryption_iterations,
             salt: options.encryption_salt.as_deref(),
+            precomputed_key: None,
         });
+
+        if let Some(ref mut enc) = encryption {
+            if let Some(salt) = enc.salt {
+                let mut key_bytes = [0u8; 32];
+                pbkdf2_hmac::<Sha256>(
+                    enc.key.as_bytes(),
+                    salt,
+                    enc.iterations,
+                    &mut key_bytes,
+                );
+                enc.precomputed_key = Some(key_bytes);
+            }
+        }
 
         let immutable_write_behaviour = if synthetic {
             WriteBehavior::Synthetic
@@ -420,6 +434,7 @@ struct EncryptionConfig<'a> {
     key: &'a str,
     iterations: u32,
     salt: Option<&'a [u8]>,
+    precomputed_key: Option<[u8; 32]>,
 }
 
 async fn write(
@@ -474,13 +489,18 @@ async fn write(
                     rng.fill(&mut nonce_bytes);
                     let nonce = Nonce::from_slice(&nonce_bytes);
 
-                    let mut key_bytes = [0u8; 32];
-                    pbkdf2_hmac::<Sha256>(
-                        encryption.key.as_bytes(),
-                        &salt_bytes,
-                        encryption.iterations,
-                        &mut key_bytes,
-                    );
+                    let key_bytes = if let Some(key) = encryption.precomputed_key {
+                        key
+                    } else {
+                        let mut key_bytes = [0u8; 32];
+                        pbkdf2_hmac::<Sha256>(
+                            encryption.key.as_bytes(),
+                            &salt_bytes,
+                            encryption.iterations,
+                            &mut key_bytes,
+                        );
+                        key_bytes
+                    };
                     let cipher = Aes256Gcm::new_from_slice(&key_bytes).unwrap();
 
                     match cipher.encrypt(nonce, contents.as_ref()) {
