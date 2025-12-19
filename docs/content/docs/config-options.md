@@ -148,3 +148,15 @@ Writes logs to the given logfile, in addition to the console. Replaces the file 
 | CLI Flag           | ENV Variable       | Config Key |
 |--------------------|--------------------|------------|
 | `--logfile <PATH>` | `PAGEFIND_LOGFILE` | `logfile`  |
+
+### Encryption key
+This version supports encrypting the indexes. That means the server cannot read the content. This is best combined with a client side encryption algorithm for the webpage which allows you to store data on untrusted or unsecure servers and hosts.
+The key should be a string, PBKDF2 is used to derive the key from this. The defaults iterations are designed for speed, if you store really sensitive information you might want to increase it.
+
+NOTE: This is LLM generated code to a large part, while I have reviewed it, I cannot really say if this is secure against a motivated attacker or not. 
+
+| CLI Flag                          | ENV Variable                      | Config Key            |
+|-----------------------------------|-----------------------------------|-----------------------|
+| `--encryption-key <KEY>`          | `PAGEFIND_ENCRYPTION_KEY`         | `encryption_key`      |
+| `--encryption-iterations <COUNT>` | `PAGEFIND_ENCRYPTION_ITERATIONS`  | `encryption_iterations` |
+| `--encryption-salt <SALT>`        | `PAGEFIND_ENCRYPTION_SALT`        | `encryption_salt`     |

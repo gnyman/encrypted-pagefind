@@ -15,6 +15,8 @@ const asyncSleep = async (ms = 100) => {
 const isBrowser = () =>
   typeof window !== "undefined" && typeof document !== "undefined";
 
+const ENCRYPTED_MAGIC_PBKDF2 = "pagefind_e2c";
+
 export class PagefindInstance {
   backend: any;
   decoder: TextDecoder;
@@ -28,6 +30,11 @@ export class PagefindInstance {
   mergeFilter: Object;
   ranking?: PagefindRankingWeights;
   highlightParam: string | null;
+  encryptionKey?: string;
+  storeKeyInLocalStorage: boolean;
+  encryptionKeyCache: Map<string, Uint8Array>;
+  cryptoWarningIssued: boolean;
+  storageWarningIssued: boolean;
 
   loaded_chunks: Record<string, Promise<void>>;
   loaded_filters: Record<string, Promise<void>>;
@@ -78,6 +85,11 @@ export class PagefindInstance {
     this.mergeFilter = opts.mergeFilter ?? {};
     this.ranking = opts.ranking;
     this.highlightParam = opts.highlightParam ?? null;
+    this.encryptionKey = opts.encryptionKey;
+    this.storeKeyInLocalStorage = opts.storeKeyInLocalStorage ?? false;
+    this.encryptionKeyCache = new Map();
+    this.cryptoWarningIssued = false;
+    this.storageWarningIssued = false;
 
     this.loaded_chunks = {};
     this.loaded_filters = {};
@@ -118,6 +130,8 @@ export class PagefindInstance {
       "mergeFilter",
       "highlightParam",
       "ranking",
+      "encryptionKey",
+      "storeKeyInLocalStorage",
     ];
     for (const [k, v] of Object.entries(options)) {
       if (k === "mergeFilter") {
@@ -134,6 +148,12 @@ export class PagefindInstance {
         if (k === "mergeFilter" && typeof v === "object") this.mergeFilter = v;
         if (k === "highlightParam" && typeof v === "string")
           this.highlightParam = v;
+        if (k === "encryptionKey" && typeof v === "string") {
+          this.encryptionKey = v;
+          this.encryptionKeyCache.clear();
+        }
+        if (k === "storeKeyInLocalStorage" && typeof v === "boolean")
+          this.storeKeyInLocalStorage = v;
       } else if (!["basePath"].includes(k)) {
         console.warn(
           `Unknown Pagefind option ${k}. Allowed options: [${opts.join(", ")}]`,
@@ -147,7 +167,198 @@ export class PagefindInstance {
     this.raw_ptr = this.backend.enter_playground_mode(ptr);
   }
 
-  decompress(data: Uint8Array, file = "unknown file") {
+  private warnCryptoUnavailable() {
+    if (this.cryptoWarningIssued) return;
+    this.cryptoWarningIssued = true;
+    console.error(
+      "Pagefind: Web Crypto API not available. Encrypted indexes require a secure context (HTTPS or localhost) and a modern browser.",
+    );
+  }
+
+  private getCryptoOrThrow(): Crypto {
+    const crypto = globalThis?.crypto;
+    if (!crypto?.subtle) {
+      this.warnCryptoUnavailable();
+      throw new Error("Pagefind: Decryption failed (Web Crypto API not available).");
+    }
+    return crypto;
+  }
+
+  private getLocalStorage(): Storage | null {
+    if (!this.storeKeyInLocalStorage) return null;
+    if (!isBrowser() || typeof window.localStorage === "undefined") {
+      if (!this.storageWarningIssued) {
+        this.storageWarningIssued = true;
+        console.warn(
+          "Pagefind: storeKeyInLocalStorage is enabled, but localStorage is not available in this environment.",
+        );
+      }
+      return null;
+    }
+    return window.localStorage;
+  }
+
+  private bytesToHex(bytes: Uint8Array): string {
+    let hex = "";
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, "0");
+    }
+    return hex;
+  }
+
+  private hexToBytes(value: string): Uint8Array {
+    if (value.length % 2 !== 0) return new Uint8Array();
+    const bytes = new Uint8Array(value.length / 2);
+    for (let i = 0; i < value.length; i += 2) {
+      const byte = Number.parseInt(value.slice(i, i + 2), 16);
+      if (Number.isNaN(byte)) return new Uint8Array();
+      bytes[i / 2] = byte;
+    }
+    return bytes;
+  }
+
+  private getCachedKey(cacheKey: string): Uint8Array | null {
+    const cached = this.encryptionKeyCache.get(cacheKey);
+    if (cached) return cached;
+
+    const storage = this.getLocalStorage();
+    if (!storage) return null;
+
+    const stored = storage.getItem(cacheKey);
+    if (!stored) return null;
+
+    const bytes = this.hexToBytes(stored);
+    if (!bytes.length) return null;
+
+    this.encryptionKeyCache.set(cacheKey, bytes);
+    return bytes;
+  }
+
+  private storeCachedKey(cacheKey: string, bytes: Uint8Array) {
+    this.encryptionKeyCache.set(cacheKey, bytes);
+    const storage = this.getLocalStorage();
+    if (!storage) return;
+    const encoded = this.bytesToHex(bytes);
+    if (encoded) {
+      storage.setItem(cacheKey, encoded);
+    }
+  }
+
+  private getPbkdf2CacheKey(salt: Uint8Array, iterations: number) {
+    const saltKey = this.bytesToHex(salt);
+    return `pagefind:enc:pbkdf2:${this.basePath}:${iterations}:${saltKey}`;
+  }
+
+  private async derivePbkdf2KeyBytes(
+    salt: Uint8Array,
+    iterations: number,
+  ): Promise<Uint8Array> {
+    if (!this.encryptionKey) return new Uint8Array();
+    const cacheKey = this.getPbkdf2CacheKey(salt, iterations);
+    const cached = this.getCachedKey(cacheKey);
+    if (cached) return cached;
+
+    const crypto = this.getCryptoOrThrow();
+    const encoder = new TextEncoder();
+    const keyData = encoder.encode(this.encryptionKey);
+    const keyMaterial = await crypto.subtle.importKey(
+      "raw",
+      keyData,
+      "PBKDF2",
+      false,
+      ["deriveBits"],
+    );
+    const bits = await crypto.subtle.deriveBits(
+      {
+        name: "PBKDF2",
+        salt: salt as BufferSource,
+        iterations,
+        hash: "SHA-256",
+      },
+      keyMaterial,
+      256,
+    );
+    const keyBytes = new Uint8Array(bits);
+    this.storeCachedKey(cacheKey, keyBytes);
+    return keyBytes;
+  }
+
+  private async decryptWithKeyBytes(
+    keyBytes: Uint8Array,
+    nonce: Uint8Array,
+    ciphertext: Uint8Array,
+  ): Promise<Uint8Array> {
+    const crypto = this.getCryptoOrThrow();
+    const key = await crypto.subtle.importKey(
+      "raw",
+      keyBytes as BufferSource,
+      "AES-GCM",
+      false,
+      ["decrypt"],
+    );
+    const decrypted = await crypto.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv: nonce as BufferSource,
+      },
+      key,
+      ciphertext as BufferSource,
+    );
+    return new Uint8Array(decrypted);
+  }
+
+  private async decryptPbkdf2(
+    nonce: Uint8Array,
+    ciphertext: Uint8Array,
+    salt: Uint8Array,
+    iterations: number,
+  ): Promise<Uint8Array> {
+    const keyBytes = await this.derivePbkdf2KeyBytes(salt, iterations);
+    if (!keyBytes.length) {
+      throw new Error("Pagefind: Decryption failed (no encryption key).");
+    }
+    try {
+      return await this.decryptWithKeyBytes(keyBytes, nonce, ciphertext);
+    } catch (e) {
+      throw new Error("Pagefind: Decryption failed (wrong key or corrupted data).");
+    }
+  }
+
+  async decompress(data: Uint8Array, file = "unknown file") {
+    const magic = this.decoder.decode(data.slice(0, 12));
+    if (magic === ENCRYPTED_MAGIC_PBKDF2) {
+      if (!this.encryptionKey) {
+        throw new Error(
+          `Pagefind: Encrypted index chunk found (${file}), but no encryption key was configured.\nSee https://pagefind.app/docs/search-config/#encryption-key`,
+        );
+      }
+
+      if (data.length < 12 + 1 + 4 + 12) {
+        throw new Error(`Pagefind: Encrypted index header is invalid (${file}).`);
+      }
+
+      const saltLen = data[12];
+      const iterationsOffset = 13;
+      const iterationsView = new DataView(
+        data.buffer,
+        data.byteOffset + iterationsOffset,
+        4,
+      );
+      const iterations = iterationsView.getUint32(0, false);
+      const saltStart = iterationsOffset + 4;
+      const saltEnd = saltStart + saltLen;
+      const nonceStart = saltEnd;
+      const nonceEnd = nonceStart + 12;
+
+      if (!saltLen || !iterations || data.length < nonceEnd) {
+        throw new Error(`Pagefind: Encrypted index header is invalid (${file}).`);
+      }
+
+      const salt = data.slice(saltStart, saltEnd);
+      const nonce = data.slice(nonceStart, nonceEnd);
+      const ciphertext = data.slice(nonceEnd);
+      data = await this.decryptPbkdf2(nonce, ciphertext, salt, iterations);
+    }
     if (this.decoder.decode(data.slice(0, 12)) === "pagefind_dcd") {
       // File is already decompressed
       return data.slice(12);
@@ -263,7 +474,7 @@ export class PagefindInstance {
         `${this.basePath}pagefind.${index}.pf_meta`,
       );
       let compressed_meta = await compressed_resp.arrayBuffer();
-      this.searchMeta = this.decompress(
+      this.searchMeta = await this.decompress(
         new Uint8Array(compressed_meta),
         "Pagefind metadata",
       );
@@ -277,7 +488,7 @@ export class PagefindInstance {
       const wasm_url = `${this.basePath}wasm.${language}.pagefind`;
       let compressed_resp = await fetch(wasm_url);
       let compressed_wasm = await compressed_resp.arrayBuffer();
-      const final_wasm = this.decompress(
+      const final_wasm = await this.decompress(
         new Uint8Array(compressed_wasm),
         "Pagefind WebAssembly",
       );
@@ -295,7 +506,7 @@ export class PagefindInstance {
     try {
       let compressed_resp = await fetch(url);
       let compressed_chunk = await compressed_resp.arrayBuffer();
-      let chunk = this.decompress(new Uint8Array(compressed_chunk), url);
+      let chunk = await this.decompress(new Uint8Array(compressed_chunk), url);
 
       let ptr = await this.getPtr();
       this.raw_ptr = this.backend[method](ptr, chunk);
@@ -331,7 +542,7 @@ export class PagefindInstance {
       `${this.basePath}fragment/${hash}.pf_fragment`,
     );
     let compressed_fragment = await compressed_resp.arrayBuffer();
-    let fragment = this.decompress(
+    let fragment = await this.decompress(
       new Uint8Array(compressed_fragment),
       `Fragment ${hash}`,
     );

@@ -102,3 +102,16 @@ See [multisite search > filtering](/docs/multisite/#filtering-results-by-index)
 Defaults to `false`. If set to `true`, forces Pagefind to run all search operations on the main thread instead of using a web worker.
 
 By default, Pagefind will attempt to use a web worker for search operations when available, which helps keep the main thread responsive during searches. If web workers are not supported or fail to initialize, Pagefind will automatically fall back to running on the main thread.
+
+### Encryption key
+
+```json
+{
+    "encryptionKey": "supersecret",
+    "storeKeyInLocalStorage": true
+}
+```
+
+If the search index was encrypted using the `--encryption-key` CLI flag, the same key must be provided here to allow Pagefind to decrypt the index chunks.
+If `storeKeyInLocalStorage` is set to `true`, Pagefind will cache the derived key in localStorage.
+Encrypted indexes require the Web Crypto API, which is only available in secure contexts (HTTPS or `localhost`) and in reasonably modern browsers.

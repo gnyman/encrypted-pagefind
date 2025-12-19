@@ -2,6 +2,7 @@
 
 use anyhow::{bail, Result};
 use clap::Parser;
+use rand::RngCore;
 use rust_patch::Patch;
 use serde::{Deserialize, Serialize};
 use std::{env, path::PathBuf};
@@ -156,6 +157,25 @@ pub(crate) struct PagefindInboundConfig {
     #[serde(default = "defaults::default_false")]
     pub(crate) write_playground: bool,
 
+    #[clap(
+        long,
+        help = "Encrypt the index chunks with the provided key. The key should be a string."
+    )]
+    #[clap(required = false)]
+    pub(crate) encryption_key: Option<String>,
+    #[clap(
+        long,
+        help = "Number of PBKDF2 iterations used to derive the encryption key. Defaults to 100000."
+    )]
+    #[clap(required = false)]
+    pub(crate) encryption_iterations: Option<u32>,
+    #[clap(
+        long,
+        help = "Optional salt used for key derivation. Defaults to a random salt per build."
+    )]
+    #[clap(required = false)]
+    pub(crate) encryption_salt: Option<String>,
+
     #[clap(long)]
     #[clap(required = false, hide = true)]
     #[serde(default = "defaults::default_false")]
@@ -196,6 +216,15 @@ pub struct PagefindServiceConfig {
     pub(crate) keep_index_url: Option<bool>,
     /// Output the Pagefind Playground to <bundle_dir>/playground/ when building the search index.
     pub(crate) write_playground: Option<bool>,
+    #[patch(as_option)]
+    /// Encrypt the index chunks with the provided key. The key should be a string.
+    pub(crate) encryption_key: Option<String>,
+    #[patch(as_option)]
+    /// Number of PBKDF2 iterations used to derive the encryption key.
+    pub(crate) encryption_iterations: Option<u32>,
+    #[patch(as_option)]
+    /// Optional salt used for key derivation.
+    pub(crate) encryption_salt: Option<String>,
 }
 
 mod defaults {
@@ -210,6 +239,9 @@ mod defaults {
     }
     pub fn default_false() -> bool {
         false
+    }
+    pub fn default_encryption_iterations() -> u32 {
+        100_000
     }
 }
 
@@ -229,6 +261,9 @@ pub(crate) struct SearchOptions {
     pub(crate) keep_index_url: bool,
     pub(crate) running_as_service: bool,
     pub(crate) write_playground: bool,
+    pub(crate) encryption_key: Option<String>,
+    pub(crate) encryption_iterations: u32,
+    pub(crate) encryption_salt: Option<Vec<u8>>,
     pub(crate) config_warnings: ConfigWarnings,
 }
 
@@ -295,6 +330,16 @@ impl SearchOptions {
                 include_characters.extend(custom_include_characters.chars());
             }
 
+            let encryption_salt = match config.encryption_salt {
+                Some(salt) => Some(salt.into_bytes()),
+                None if config.encryption_key.is_some() => {
+                    let mut salt = [0u8; 16];
+                    rand::thread_rng().fill_bytes(&mut salt);
+                    Some(salt.to_vec())
+                }
+                None => None,
+            };
+
             Ok(Self {
                 working_directory,
                 site_source,
@@ -313,6 +358,11 @@ impl SearchOptions {
                 keep_index_url: config.keep_index_url,
                 running_as_service: config.service,
                 write_playground: config.write_playground,
+                encryption_key: config.encryption_key,
+                encryption_iterations: config
+                    .encryption_iterations
+                    .unwrap_or_else(|| defaults::default_encryption_iterations()),
+                encryption_salt,
                 config_warnings: warnings,
             })
         }

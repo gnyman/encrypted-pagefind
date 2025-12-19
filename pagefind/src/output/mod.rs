@@ -2,6 +2,14 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use aes_gcm::{
+    aead::{Aead, KeyInit},
+    Aes256Gcm, Nonce,
+};
+use rand::Rng;
+use pbkdf2::pbkdf2_hmac;
+use sha2::Sha256;
+
 use crate::index::PagefindIndexes;
 use crate::{SearchOptions, PAGEFIND_VERSION};
 use flate2::write::GzEncoder; // TODO: Replace flate2 with async-compression since we
@@ -15,6 +23,9 @@ use tokio::io::AsyncWriteExt;
 use tokio::time::sleep;
 
 mod entry;
+
+const ENCRYPTED_MAGIC: &[u8] = b"pagefind_e2c";
+const ENCRYPTED_SALT_LEN: usize = 16;
 
 const GENERIC_WEB_WASM: &[u8] = include_bytes!(concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -149,54 +160,63 @@ async fn write_common(
             vec![&js],
             Compress::None,
             write_behavior,
+            None,
         ),
         write(
             outdir.join("pagefind-highlight.js"),
             vec![HIGHLIGHT_JS],
             Compress::None,
             write_behavior,
+            None,
         ),
         write(
             outdir.join("pagefind-worker.js"),
             vec![&worker_js],
             Compress::None,
             write_behavior,
+            None,
         ),
         write(
             outdir.join("pagefind-ui.js"),
             vec![WEB_UI_JS],
             Compress::None,
             write_behavior,
+            None,
         ),
         write(
             outdir.join("pagefind-ui.css"),
             vec![WEB_UI_CSS],
             Compress::None,
             write_behavior,
+            None,
         ),
         write(
             outdir.join("pagefind-modular-ui.js"),
             vec![WEB_MODULAR_UI_JS],
             Compress::None,
             write_behavior,
+            None,
         ),
         write(
             outdir.join("pagefind-modular-ui.css"),
             vec![WEB_MODULAR_UI_CSS],
             Compress::None,
             write_behavior,
+            None,
         ),
         write(
             outdir.join("wasm.unknown.pagefind"),
             vec![GENERIC_WEB_WASM],
             Compress::None,
             write_behavior,
+            None,
         ),
         write(
             outdir.join("pagefind-entry.json"),
             vec![encoded_entry_meta.as_bytes()],
             Compress::None,
             write_behavior,
+            None,
         ),
     ];
 
@@ -207,18 +227,21 @@ async fn write_common(
                 vec![crate::playground::PLAYGROUND_HTML.as_bytes()],
                 Compress::None,
                 write_behavior,
+                None,
             ),
             write(
                 outdir.join("playground/pagefind-playground.js"),
                 vec![crate::playground::PLAYGROUND_JS.as_bytes()],
                 Compress::None,
                 write_behavior,
+                None,
             ),
             write(
                 outdir.join("playground/pagefind-playground.css"),
                 vec![crate::playground::PLAYGROUND_CSS.as_bytes()],
                 Compress::None,
                 write_behavior,
+                None,
             ),
         ]);
     }
@@ -289,6 +312,12 @@ impl PagefindIndexes {
         outdir: &PathBuf,
         synthetic: bool,
     ) -> Option<Vec<SyntheticFile>> {
+        let encryption = options.encryption_key.as_deref().map(|key| EncryptionConfig {
+            key,
+            iterations: options.encryption_iterations,
+            salt: options.encryption_salt.as_deref(),
+        });
+
         let immutable_write_behaviour = if synthetic {
             WriteBehavior::Synthetic
         } else {
@@ -300,6 +329,7 @@ impl PagefindIndexes {
             vec![&self.meta_index.1],
             Compress::GZ,
             immutable_write_behaviour,
+            encryption,
         )];
 
         if self.language != "unknown" {
@@ -316,6 +346,7 @@ impl PagefindIndexes {
                     } else {
                         WriteBehavior::Disk
                     },
+                    None,
                 ));
             } else {
                 options.logger.v_warn(format!(
@@ -332,6 +363,7 @@ impl PagefindIndexes {
                 vec![fragment.as_bytes()],
                 Compress::GZ,
                 immutable_write_behaviour,
+                encryption,
             )
         }));
 
@@ -341,6 +373,7 @@ impl PagefindIndexes {
                 vec![index],
                 Compress::GZ,
                 immutable_write_behaviour,
+                encryption,
             )
         }));
 
@@ -350,6 +383,7 @@ impl PagefindIndexes {
                 vec![index],
                 Compress::GZ,
                 immutable_write_behaviour,
+                encryption,
             )
         }));
 
@@ -381,11 +415,19 @@ pub struct SyntheticFile {
     pub contents: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+struct EncryptionConfig<'a> {
+    key: &'a str,
+    iterations: u32,
+    salt: Option<&'a [u8]>,
+}
+
 async fn write(
     filename: PathBuf,
     content_chunks: Vec<&[u8]>,
     compression: Compress,
     write_behavior: WriteBehavior,
+    encryption: Option<EncryptionConfig<'_>>,
 ) -> Option<SyntheticFile> {
     let mut file = None;
 
@@ -414,7 +456,49 @@ async fn write(
                 gz.write_all(b"pagefind_dcd").unwrap();
                 gz.write_all(chunk).unwrap();
             }
-            if let Ok(contents) = gz.finish() {
+            if let Ok(mut contents) = gz.finish() {
+                if let Some(encryption) = encryption {
+                    let mut rng = rand::thread_rng();
+                    let salt_bytes = if let Some(salt) = encryption.salt {
+                        salt.to_vec()
+                    } else {
+                        let mut salt = vec![0u8; ENCRYPTED_SALT_LEN];
+                        rng.fill(&mut salt[..]);
+                        salt
+                    };
+                    if salt_bytes.len() > u8::MAX as usize {
+                        panic!("Encryption salt too long (max 255 bytes).");
+                    }
+
+                    let mut nonce_bytes = [0u8; 12];
+                    rng.fill(&mut nonce_bytes);
+                    let nonce = Nonce::from_slice(&nonce_bytes);
+
+                    let mut key_bytes = [0u8; 32];
+                    pbkdf2_hmac::<Sha256>(
+                        encryption.key.as_bytes(),
+                        &salt_bytes,
+                        encryption.iterations,
+                        &mut key_bytes,
+                    );
+                    let cipher = Aes256Gcm::new_from_slice(&key_bytes).unwrap();
+
+                    match cipher.encrypt(nonce, contents.as_ref()) {
+                        Ok(mut encrypted) => {
+                            let mut final_contents = ENCRYPTED_MAGIC.to_vec();
+                            final_contents.push(salt_bytes.len() as u8);
+                            final_contents.extend_from_slice(&encryption.iterations.to_be_bytes());
+                            final_contents.extend_from_slice(&salt_bytes);
+                            final_contents.extend_from_slice(&nonce_bytes);
+                            final_contents.append(&mut encrypted);
+                            contents = final_contents;
+                        }
+                        Err(e) => {
+                            panic!("Encryption failed: {}", e);
+                        }
+                    }
+                }
+
                 if let Some(mut file) = file {
                     file.write_all(&contents).await.unwrap();
                 } else {

@@ -43,6 +43,15 @@ declare global {
      * falling back to the main thread if workers are not supported or fail to initialize.
      */
     noWorker?: boolean;
+    /**
+     * If using encrypted index chunks, provide the decryption key here.
+     */
+    encryptionKey?: string;
+    /**
+     * Cache the derived encryption key in localStorage (opt-in).
+     * Only available in browser contexts (not workers).
+     */
+    storeKeyInLocalStorage?: boolean;
   };
 
   type PagefindRankingWeights = {
